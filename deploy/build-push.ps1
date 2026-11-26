@@ -3,8 +3,8 @@
   Gera as imagens do Milheirinho e envia ao registry do homelab.
 
 .DESCRIPTION
-  Espera os três repositórios lado a lado:
-    Projects\miles-api, Projects\miles-frontend, Projects\miles-crawlers
+  Espera os repositórios lado a lado:
+    Projects\miles-api, Projects\miles-frontend, Projects\miles-crawlers, Projects\miles-admin
 
   Cada imagem recebe duas tags: a versão (padrão: data e hora) e "latest".
   O stack do Portainer usa "latest"; a tag de versão serve para voltar atrás.
@@ -20,8 +20,8 @@ param(
     # que chama a API, então um endereço da rede local quebra o site para quem está fora.
     [string]$ApiUrl = "https://api.milheirinho.com",
     [string]$Tag = (Get-Date -Format "yyyyMMdd-HHmm"),
-    [ValidateSet("api", "frontend", "smiles-worker", "bridge")]
-    [string[]]$Only = @("api", "frontend", "smiles-worker", "bridge"),
+    [ValidateSet("api", "frontend", "smiles-worker", "bridge", "admin")]
+    [string[]]$Only = @("api", "frontend", "smiles-worker", "bridge", "admin"),
     [switch]$NoPush
 )
 
@@ -36,7 +36,9 @@ $images = @(
     @{ Key = "smiles-worker"; Name = "miles-smiles-worker"; Context = $crawlers;
        Args = @("-f", (Join-Path $crawlers "crawler\Dockerfile")) },
     @{ Key = "bridge"; Name = "miles-bridge"; Context = $crawlers;
-       Args = @("-f", (Join-Path $crawlers "crawler\Dockerfile.bridge")) }
+       Args = @("-f", (Join-Path $crawlers "crawler\Dockerfile.bridge")) },
+    # Painel admin: só rede local; senha e acessos vêm do ambiente da stack.
+    @{ Key = "admin"; Name = "milheirinho-admin"; Context = Join-Path $projects "miles-admin"; Args = @() }
 )
 
 function Invoke-Docker {

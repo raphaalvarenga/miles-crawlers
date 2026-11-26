@@ -7,6 +7,7 @@ Tudo roda em `192.168.1.40`:
 | Registry de imagens | `192.168.1.40:5050` |
 | Site (frontend) | http://192.168.1.40:3080 (público: https://milheirinho.com) |
 | API | http://192.168.1.40:5000 (público: https://api.milheirinho.com) |
+| Painel admin | http://192.168.1.40:3090 (só rede local; usuário `admin`, senha `ADMIN_PASSWORD`) |
 | Worker da Smiles (Camoufox) | desligado (0 réplicas); veja abaixo |
 
 Postgres e RabbitMQ continuam onde já estão. A ponte da extensão (`bridge`) roda na
@@ -45,7 +46,7 @@ No PowerShell, na pasta `miles-crawlers`:
 .\deploy\build-push.ps1
 ```
 
-Gera `miles-api`, `milheirinho-frontend`, `miles-smiles-worker` e `miles-bridge`, cada uma com
+Gera `miles-api`, `milheirinho-frontend`, `miles-smiles-worker`, `miles-bridge` e `milheirinho-admin`, cada uma com
 a tag da versão (data e hora) e `latest`. Para gerar só algumas:
 `.\deploy\build-push.ps1 -Only api,frontend`.
 
@@ -60,7 +61,8 @@ só funciona dentro da sua rede. Se a API mudar de endereço, gere o frontend de
 2. **Stacks > Add stack**, nome `milheirinho`, cole [`milheirinho-stack.yml`](milheirinho-stack.yml).
 3. Em **Environment variables**, adicione `BRIDGE_TOKEN` com o token da extensão e, se tiver
    mais de uma extensão ligada (outro Chrome, Brave ou perfil), `PREFETCH_COUNT` com o número
-   delas (padrão 1). Faça o deploy.
+   delas (padrão 1). Para o painel admin: `ADMIN_PASSWORD`, `ADMIN_DATABASE_URL` e, para ver
+   as filas, `RABBIT_MGMT_USER` e `RABBIT_MGMT_PASSWORD`. Faça o deploy.
 
 ## Atualizar depois de mudar o código
 

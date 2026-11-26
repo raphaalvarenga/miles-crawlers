@@ -47,6 +47,32 @@ services:
       restart_policy:
         condition: any
 
+  admin:
+    # Painel admin (repo miles-admin): só na rede local, porta 3090. Nunca aponte um
+    # hostname da Cloudflare para ele. Variáveis no Portainer:
+    #   ADMIN_PASSWORD        senha do painel (usuário: admin); sem ela o painel não abre
+    #   ADMIN_DATABASE_URL    de preferência um usuário do Postgres só de leitura
+    #   RABBIT_MGMT_USER / RABBIT_MGMT_PASSWORD   para o quadro das filas (opcional)
+    image: 192.168.1.40:5050/milheirinho-admin:latest
+    ports:
+      - target: 3090
+        published: 3090
+        protocol: tcp
+    environment:
+      ADMIN_USER: admin
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DATABASE_URL: ${ADMIN_DATABASE_URL}
+      BRIDGE_URL: http://bridge:8765
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN}
+      API_URL: http://api:8080
+      RABBIT_MGMT_URL: http://192.168.1.40:15672
+      RABBIT_MGMT_USER: ${RABBIT_MGMT_USER:-}
+      RABBIT_MGMT_PASSWORD: ${RABBIT_MGMT_PASSWORD:-}
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+
   bridge:
     image: 192.168.1.40:5050/miles-bridge:latest
     ports:
