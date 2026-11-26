@@ -251,3 +251,30 @@ def test_prefetch_per_queue(monkeypatch):
     monkeypatch.delenv("PREFETCH_AZUL", raising=False)
     assert config.prefetch_for("crawl.smiles") == 2
     assert config.prefetch_for("crawl.azul") == 1
+
+
+def test_job_goes_to_the_consumer_idle_longest_not_the_first_poll():
+    async def scenario(bridge, http):
+        async def poll(who):
+            async with http.get("/jobs/next?provider=azul&wait=3", headers=_as(who)) as r:
+                return (await r.json())["id"] if r.status == 200 else None
+
+        async def finish(who, job_id):
+            await http.post(f"/jobs/{job_id}/result", headers=_as(who), json={"url": "u", "payload": FIXTURE})
+
+        # "chrome" pega o primeiro job; depois os dois esperam, chrome chegando antes.
+        first = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-26"))
+        await finish("chrome", await poll("chrome"))
+        await first
+        chrome = asyncio.create_task(poll("chrome"))
+        await asyncio.sleep(0.2)
+        worker = asyncio.create_task(poll("worker"))
+        await asyncio.sleep(0.2)
+        second = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-27"))
+        got = await worker
+        assert got is not None  # quem nunca pegou leva, mesmo tendo chegado depois
+        await finish("worker", got)
+        await second
+        assert await chrome is None
+
+    asyncio.run(with_bridge(scenario))

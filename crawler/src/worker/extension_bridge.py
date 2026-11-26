@@ -27,6 +27,7 @@ import logging
 import secrets
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 from urllib.parse import unquote
@@ -103,6 +104,7 @@ class Consumer:
         "claimed": 0, "done": 0, "failed": 0, "blocked": 0, "released": 0})
     current_job: Optional[str] = None
     last_job_at: Optional[float] = None
+    last_claim_at: float = 0.0  # rodízio: o job vai para quem pegou um há mais tempo
 
     def as_dict(self, now: float) -> dict:
         return {
@@ -136,7 +138,9 @@ class ExtensionBridge:
         self.job_timeout_s = job_timeout_s
         self.poll_wait_s = poll_wait_s
         self.requeue_unclaimed = requeue_unclaimed
-        self._queues: dict[str, asyncio.Queue] = {}
+        # Jobs à espera de consumidor e consumidores à espera de job, por programa.
+        self._pending: dict[str, deque[BridgeJob]] = {}
+        self._waiters: dict[str, list[tuple[Consumer, asyncio.Future]]] = {}
         self._jobs: dict[str, BridgeJob] = {}
         self._seq = itertools.count(1)
         self.last_poll_at: dict[str, float] = {}
@@ -144,8 +148,31 @@ class ExtensionBridge:
         self.consumers: dict[str, Consumer] = {}
 
     # ── lado do worker ────────────────────────────────────────────────────
-    def _queue(self, provider: str) -> asyncio.Queue:
-        return self._queues.setdefault(provider, asyncio.Queue())
+    def _enqueue(self, job: BridgeJob) -> None:
+        """Entrega a quem está esperando e pegou um job há mais tempo; sem ninguém, guarda.
+
+        Não é por ordem de chegada da consulta: com consultas longas do mesmo tamanho,
+        quem está um pouco adiantado no ciclo ganharia quase todos os jobs.
+        """
+        waiters = [(c, f) for c, f in self._waiters.get(job.provider, [])
+                   if not f.done() and c.id not in job.released_by]
+        if waiters:
+            consumer, future = min(waiters, key=lambda w: w[0].last_claim_at)
+            future.set_result(job)
+        else:
+            self._pending.setdefault(job.provider, deque()).append(job)
+
+    def _take_pending(self, provider: str, consumer: Consumer) -> Optional[BridgeJob]:
+        pending = self._pending.get(provider)
+        if not pending:
+            return None
+        for job in list(pending):
+            if job.future.done():  # expirou antes de alguém pegar
+                pending.remove(job)
+            elif consumer.id not in job.released_by:
+                pending.remove(job)
+                return job
+        return None
 
     def crawler_for(self, provider: str):
         async def crawl(origem: str, destino: str, data: str, adultos: int = 1):
@@ -165,7 +192,7 @@ class ExtensionBridge:
         )
         job.waiting_since = job.created_at
         self._jobs[job.id] = job
-        await self._queue(provider).put(job)
+        self._enqueue(job)
         logger.info("Ponte: job %s aguardando a extensão %s", job.id, url)
         try:
             payload = await self._wait(job)
@@ -262,7 +289,7 @@ class ExtensionBridge:
         return web.json_response({
             "ok": True,
             "providers": sorted(PROVIDERS),
-            "waiting": {p: q.qsize() for p, q in self._queues.items()},
+            "waiting": {p: sum(1 for j in q if not j.future.done()) for p, q in self._pending.items()},
             "in_flight": sum(1 for j in self._jobs.values() if j.claimed_at is not None),
             "last_poll_at": self.last_poll_at,
             "last_result_at": self.last_result_at,
@@ -280,32 +307,30 @@ class ExtensionBridge:
             wait = min(max(float(request.query.get("wait", self.poll_wait_s)), 0), 25)
         except ValueError:
             wait = self.poll_wait_s
-        queue = self._queue(provider)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + wait
-        seen: set[str] = set()  # jobs que este consumidor devolveu: ficam para outro
-        while True:
-            remaining = deadline - loop.time()
-            try:
-                job = queue.get_nowait() if remaining <= 0 else await asyncio.wait_for(queue.get(), remaining)
-            except (asyncio.TimeoutError, asyncio.QueueEmpty):
-                return web.Response(status=204)
-            if job.future.done():  # expirou antes de alguém pegar
-                continue
-            if consumer.id not in job.released_by:
-                return self._hand_out(job, consumer)
-            # Volta na hora para a fila (outro consumidor pode pegar durante este long poll).
-            queue.put_nowait(job)
-            if job.id in seen:  # deu a volta na fila: só sobrou o que ele devolveu
-                if remaining <= 0:
-                    return web.Response(status=204)
-                await asyncio.sleep(min(1.0, remaining))
-                seen.clear()
-            seen.add(job.id)
+        job = self._take_pending(provider, consumer)
+        if job is not None:
+            return self._hand_out(job, consumer)
+        if wait <= 0:
+            return web.Response(status=204)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        entry = (consumer, future)
+        self._waiters.setdefault(provider, []).append(entry)
+        try:
+            job = await asyncio.wait_for(asyncio.shield(future), wait)
+        except asyncio.TimeoutError:
+            return web.Response(status=204)
+        finally:
+            self._waiters[provider].remove(entry)
+            # Consulta encerrada (timeout ou conexão caiu) logo depois de receber um job:
+            # o job volta para a fila em vez de se perder.
+            if future.done() and not future.cancelled() and (job is None or job is not future.result()):
+                self._enqueue(future.result())
+        return self._hand_out(job, consumer)
 
     def _hand_out(self, job: BridgeJob, consumer: Consumer) -> web.Response:
         job.claimed_at = time.time()
         job.claimed_by = consumer.id
+        consumer.last_claim_at = job.claimed_at
         consumer.current_job = job.id
         consumer.jobs["claimed"] += 1
         logger.info("Ponte: job %s entregue à extensão %s (%s)", job.id, consumer.name or consumer.id, consumer.ip)
@@ -391,5 +416,5 @@ class ExtensionBridge:
         job.claimed_at = None
         job.claimed_by = None
         job.waiting_since = time.time()
-        self._queue(job.provider).put_nowait(job)
+        self._enqueue(job)
         return web.json_response({"ok": True, "requeued": True})
