@@ -21,6 +21,9 @@ services:
         protocol: tcp
     environment:
       ASPNETCORE_ENVIRONMENT: Production
+      # Busca com o cabeçalho X-Milheirinho-Internal-Token igual a este segredo fica marcada
+      # como interna (rodadas de teste por script) e sai do Analytics do painel. Vazio: nenhuma.
+      Search__InternalToken: ${SEARCH_INTERNAL_TOKEN:-}
       # Para trocar sem gerar imagem nova, descomente e ajuste:
       # ConnectionStrings__Postgres: "Host=192.168.1.40;Port=5432;Username=postgres;Password=...;Database=milesdb"
       # RabbitMq__Host: "192.168.1.40"
