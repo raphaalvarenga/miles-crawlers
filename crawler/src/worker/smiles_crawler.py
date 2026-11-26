@@ -40,8 +40,12 @@ def _summary(payload) -> str:
     return json.dumps(info, ensure_ascii=False, default=str)
 
 
-def _capture_once(url):
-    """Abre um navegador novo, carrega a busca e devolve as respostas de disponibilidade."""
+def _capture_once(url, deadline: Optional[float] = None):
+    """Abre um navegador novo, carrega a busca e devolve as respostas de disponibilidade.
+
+    deadline (time.monotonic) limita o tempo total: o cliente da ponte precisa devolver
+    o job antes de a ponte desistir dele.
+    """
     captured = []
     matching_urls = []
     state = {"api_found": False, "responses": 0}
@@ -78,10 +82,21 @@ def _capture_once(url):
 
         page.on("response", handle_response)
         try:
-            page.goto(url, wait_until="networkidle", timeout=120000)
+            goto_ms = 120000
+            if deadline is not None:
+                goto_ms = max(5000, min(goto_ms, int((deadline - time.monotonic()) * 1000)))
+            try:
+                page.goto(url, wait_until="networkidle", timeout=goto_ms)
+            except Exception as error:
+                # networkidle pode não chegar (página que fica consultando); vale o que já veio.
+                if not captured:
+                    raise
+                logger.info("Smiles: a página não sossegou (%s); seguindo com o que veio", error)
             empty_since = None
             for _ in range(120):
                 if any(_flight_count(p) for p in captured):
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
                     break
                 if state["api_found"]:
                     # Resposta sem voos: dá um tempo para a página buscar de novo sozinha.

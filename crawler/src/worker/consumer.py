@@ -5,7 +5,7 @@ import os
 from datetime import date
 import aio_pika
 from aio_pika import IncomingMessage, ExchangeType
-from worker.config import RABBIT_URL, QUEUE_NAME, PREFETCH_COUNT
+from worker.config import RABBIT_URL, QUEUE_NAME, prefetch_for
 from worker.db import (
     init_db,
     close_db,
@@ -158,7 +158,7 @@ async def handle_message(message: IncomingMessage):
                     )
 
 async def main(queue_names=None):
-    """Consome QUEUE_NAME, ou várias filas no mesmo canal (prefetch vale por fila)."""
+    """Consome QUEUE_NAME, ou várias filas, cada uma no seu canal com o seu prefetch."""
     queue_names = list(queue_names or [QUEUE_NAME])
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -166,12 +166,13 @@ async def main(queue_names=None):
     )
     await init_db()
     connection = await aio_pika.connect_robust(RABBIT_URL)
-    channel = await connection.channel()
-    await channel.set_qos(prefetch_count=PREFETCH_COUNT)
-
     for name in queue_names:
+        channel = await connection.channel()
+        prefetch = prefetch_for(name)
+        await channel.set_qos(prefetch_count=prefetch)
         queue = await channel.declare_queue(name, passive=True)
         await queue.consume(handle_message)
+        logger.info("Fila %s: prefetch %d", name, prefetch)
 
     print(f"Listening on {', '.join(queue_names)}...")
     try:

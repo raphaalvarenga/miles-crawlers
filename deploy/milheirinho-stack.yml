@@ -85,9 +85,11 @@ services:
     environment:
       BRIDGE_TOKEN: ${BRIDGE_TOKEN}
       # Jobs por fila (programa) que a ponte segura ao mesmo tempo. Use o número de
-      # extensões ligadas (cada Chrome/Brave/perfil conta uma): com 1, as outras ficam
-      # paradas; acima do número de extensões, o job que ninguém pegar volta para a fila.
+      # consumidores daquele programa (cada Chrome/Brave/perfil conta um, e o smiles-worker
+      # conta na Smiles): com 1, os outros ficam parados; acima disso, o job que ninguém
+      # pegar volta para a fila. PREFETCH_<PROGRAMA> vale para uma fila só.
       PREFETCH_COUNT: ${PREFETCH_COUNT:-1}
+      PREFETCH_SMILES: ${PREFETCH_SMILES:-2}
       # Job que nenhuma extensão pegar em BRIDGE_CLAIM_TIMEOUT_S volta para a fila do RabbitMQ
       # (até expirar pelo TTL da API, 30 min). Com BRIDGE_REQUEUE_UNCLAIMED=0 ele falha na hora.
       # BRIDGE_REQUEUE_UNCLAIMED: "1"
@@ -103,18 +105,23 @@ services:
         condition: any
 
   smiles-worker:
+    # Camoufox como mais um consumidor da ponte (aparece em GET /consumers e no painel).
+    # Não lê o RabbitMQ: pede jobs da Smiles à ponte, como a extensão. O que não conseguir
+    # (sem resposta, erro do site, verificação anti-bot) devolve à ponte, e uma extensão
+    # pega o mesmo job. Pausa sozinho: 2 min depois de uma falha, 15 min depois de 3
+    # seguidas, 30 min depois de uma verificação anti-bot (ver crawler/run_bridge_client.py).
     image: 192.168.1.40:5050/miles-smiles-worker:latest
+    command: ["python", "run_bridge_client.py"]
     environment:
-      QUEUE_NAME: crawl.smiles
-      PREFETCH_COUNT: "1"
-      # RABBIT_URL: "amqp://admin:...@192.168.1.40"
-      # DATABASE_URL: "postgresql://postgres:...@192.168.1.40:5432/milesdb"
+      BRIDGE_URL: http://bridge:8765
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN}
+      # Fixo: o hostname do contêiner muda a cada deploy e viraria outro consumidor no painel.
+      WORKER_ID: smiles-worker
+      # WORKER_MAX_PER_HOUR: "60"
+      # WORKER_DELAY_MIN_S: "8"
+      # WORKER_DELAY_MAX_S: "20"
     deploy:
-      # Desligado: a Smiles passou a pedir "Validação de segurança" ao Camoufox, e a
-      # fila crawl.smiles agora é atendida pela ponte + extensão no Chrome (run_bridge.py).
-      # Para voltar a usar o Camoufox, troque para 1 e rode a ponte com
-      # BRIDGE_QUEUES=crawl.azul,crawl.latam (as duas não podem dividir a fila).
-      replicas: 0
+      replicas: 1
       resources:
         limits:
           memory: 2G

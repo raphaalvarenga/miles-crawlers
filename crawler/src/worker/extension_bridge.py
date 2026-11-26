@@ -11,6 +11,8 @@ HTTP (Bearer token em tudo, menos /health):
     POST /jobs/{id}/result   {"url", "payload"}   JSON da API de disponibilidade
     POST /jobs/{id}/failed   {"error"}
     POST /jobs/{id}/blocked  {"url"}               verificação anti-bot na aba
+    POST /jobs/{id}/release  {"reason"}            devolve o job: outro consumidor pega
+                                                   (quem devolveu não recebe o mesmo de novo)
 
 Cada extensão se identifica nos cabeçalhos X-Consumer-Id (gerado na instalação),
 X-Consumer-Name (nome dado nas opções, codificado como URL) e X-Extension-Version.
@@ -43,6 +45,7 @@ from worker.smiles_parser import build_url as smiles_build_url, parse_smiles_fli
 logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
+MAX_RELEASES = 3  # devolvido mais vezes que isso: o job falha
 CONSUMER_ONLINE_S = 120     # sem falar com a ponte há mais que isso: desconectada
 CONSUMER_FORGET_S = 86_400  # some da lista depois de 24 h sem aparecer
 _SAFE_ID = re.compile(r"[^A-Za-z0-9._-]")
@@ -80,6 +83,10 @@ class BridgeJob:
     future: asyncio.Future
     claimed_at: Optional[float] = None
     claimed_by: Optional[str] = None
+    # Desde quando o job espera alguém pegar (muda quando um consumidor o devolve).
+    waiting_since: float = 0.0
+    released_by: set[str] = field(default_factory=set)
+    release_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -92,7 +99,8 @@ class Consumer:
     first_seen: float
     last_seen: float
     last_poll_at: dict[str, float] = field(default_factory=dict)  # provider → hora
-    jobs: dict[str, int] = field(default_factory=lambda: {"claimed": 0, "done": 0, "failed": 0, "blocked": 0})
+    jobs: dict[str, int] = field(default_factory=lambda: {
+        "claimed": 0, "done": 0, "failed": 0, "blocked": 0, "released": 0})
     current_job: Optional[str] = None
     last_job_at: Optional[float] = None
 
@@ -155,6 +163,7 @@ class ExtensionBridge:
             created_at=time.time(),
             future=asyncio.get_running_loop().create_future(),
         )
+        job.waiting_since = job.created_at
         self._jobs[job.id] = job
         await self._queue(provider).put(job)
         logger.info("Ponte: job %s aguardando a extensão %s", job.id, url)
@@ -172,18 +181,25 @@ class ExtensionBridge:
         return payload, flights
 
     async def _wait(self, job: BridgeJob) -> dict:
-        try:
-            return await asyncio.wait_for(asyncio.shield(job.future), self.claim_timeout_s)
-        except asyncio.TimeoutError:
+        # O prazo depende do estado, que muda enquanto espera: sem dono, conta desde que
+        # entrou (ou foi devolvido) na fila; com dono, desde que ele pegou.
+        while True:
             if job.claimed_at is None:
-                message = (f"nenhuma extensão pegou o job em {self.claim_timeout_s:.0f} s "
-                           "(o Chrome com a extensão está aberto?)")
-                raise (JobNotClaimed if self.requeue_unclaimed else BridgeError)(message) from None
-        remaining = job.claimed_at + self.job_timeout_s - time.time()
-        try:
-            return await asyncio.wait_for(asyncio.shield(job.future), max(remaining, 1))
-        except asyncio.TimeoutError:
-            raise BridgeError(f"a extensão não devolveu o job em {self.job_timeout_s:.0f} s") from None
+                remaining = job.waiting_since + self.claim_timeout_s - time.time()
+                if remaining <= 0:
+                    message = (f"nenhuma extensão pegou o job em {self.claim_timeout_s:.0f} s "
+                               "(o Chrome com a extensão está aberto?)")
+                    if job.release_reasons:
+                        message += f"; devolvido antes: {'; '.join(job.release_reasons)}"
+                    raise (JobNotClaimed if self.requeue_unclaimed else BridgeError)(message)
+            else:
+                remaining = job.claimed_at + self.job_timeout_s - time.time()
+                if remaining <= 0:
+                    raise BridgeError(f"a extensão não devolveu o job em {self.job_timeout_s:.0f} s")
+            try:
+                return await asyncio.wait_for(asyncio.shield(job.future), min(remaining, 1.0))
+            except asyncio.TimeoutError:
+                continue
 
     # ── lado HTTP (extensão) ──────────────────────────────────────────────
     def app(self) -> web.Application:
@@ -194,6 +210,7 @@ class ExtensionBridge:
         app.router.add_post("/jobs/{job_id}/result", self._result)
         app.router.add_post("/jobs/{job_id}/failed", self._failed)
         app.router.add_post("/jobs/{job_id}/blocked", self._blocked)
+        app.router.add_post("/jobs/{job_id}/release", self._release)
         return app
 
     async def start(self, host: str, port: int) -> web.AppRunner:
@@ -266,6 +283,7 @@ class ExtensionBridge:
         queue = self._queue(provider)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
+        seen: set[str] = set()  # jobs que este consumidor devolveu: ficam para outro
         while True:
             remaining = deadline - loop.time()
             try:
@@ -274,18 +292,30 @@ class ExtensionBridge:
                 return web.Response(status=204)
             if job.future.done():  # expirou antes de alguém pegar
                 continue
-            job.claimed_at = time.time()
-            job.claimed_by = consumer.id
-            consumer.current_job = job.id
-            consumer.jobs["claimed"] += 1
-            logger.info("Ponte: job %s entregue à extensão %s (%s)", job.id, consumer.name or consumer.id, consumer.ip)
-            return web.json_response({
-                "id": job.id,
-                "provider": job.provider,
-                "url": job.url,
-                "capture": job.capture,
-                "timeout_s": self.job_timeout_s,
-            })
+            if consumer.id not in job.released_by:
+                return self._hand_out(job, consumer)
+            # Volta na hora para a fila (outro consumidor pode pegar durante este long poll).
+            queue.put_nowait(job)
+            if job.id in seen:  # deu a volta na fila: só sobrou o que ele devolveu
+                if remaining <= 0:
+                    return web.Response(status=204)
+                await asyncio.sleep(min(1.0, remaining))
+                seen.clear()
+            seen.add(job.id)
+
+    def _hand_out(self, job: BridgeJob, consumer: Consumer) -> web.Response:
+        job.claimed_at = time.time()
+        job.claimed_by = consumer.id
+        consumer.current_job = job.id
+        consumer.jobs["claimed"] += 1
+        logger.info("Ponte: job %s entregue à extensão %s (%s)", job.id, consumer.name or consumer.id, consumer.ip)
+        return web.json_response({
+            "id": job.id,
+            "provider": job.provider,
+            "url": job.url,
+            "capture": job.capture,
+            "timeout_s": self.job_timeout_s,
+        })
 
     def _open_job(self, request: web.Request) -> Optional[BridgeJob]:
         job = self._jobs.get(request.match_info["job_id"])
@@ -334,3 +364,32 @@ class ExtensionBridge:
         self._finish(request, job, "blocked")
         job.future.set_exception(BridgeError(f"bloqueio anti-bot em {url}"))
         return web.json_response({"ok": True})
+
+    async def _release(self, request: web.Request):
+        """O consumidor não conseguiu (sem resposta, erro do site, pausado): outro tenta.
+
+        Quem devolveu não recebe o mesmo job de novo. Depois de MAX_RELEASES devoluções,
+        ou quando todos os prazos acabam, o job falha como antes.
+        """
+        body = await self._body(request)
+        job = self._open_job(request)
+        if job is None:
+            return web.json_response({"error": "job inexistente ou expirado"}, status=410)
+        consumer = self._consumer(request)
+        if job.claimed_by != consumer.id:
+            return web.json_response({"error": "job não está com este consumidor"}, status=409)
+        reason = str(body.get("reason") or "sem detalhe")[:300]
+        who = consumer.name or consumer.id
+        self._finish(request, job, "released")
+        job.released_by.add(consumer.id)
+        job.release_reasons.append(f"{who}: {reason}")
+        if len(job.release_reasons) > MAX_RELEASES:
+            logger.warning("Ponte: job %s devolvido %d vezes; falhou", job.id, len(job.release_reasons))
+            job.future.set_exception(BridgeError("devolvido por todos: " + "; ".join(job.release_reasons)))
+            return web.json_response({"ok": True, "requeued": False})
+        logger.info("Ponte: job %s devolvido por %s (%s); volta para a fila", job.id, who, reason)
+        job.claimed_at = None
+        job.claimed_by = None
+        job.waiting_since = time.time()
+        self._queue(job.provider).put_nowait(job)
+        return web.json_response({"ok": True, "requeued": True})

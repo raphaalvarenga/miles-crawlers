@@ -61,7 +61,8 @@ só funciona dentro da sua rede. Se a API mudar de endereço, gere o frontend de
 2. **Stacks > Add stack**, nome `milheirinho`, cole [`milheirinho-stack.yml`](milheirinho-stack.yml).
 3. Em **Environment variables**, adicione `BRIDGE_TOKEN` com o token da extensão e, se tiver
    mais de uma extensão ligada (outro Chrome, Brave ou perfil), `PREFETCH_COUNT` com o número
-   delas (padrão 1). Para o painel admin: `ADMIN_PASSWORD`, `ADMIN_DATABASE_URL` e, para ver
+   delas (padrão 1). Na Smiles o `smiles-worker` (Camoufox) conta como mais um consumidor:
+   `PREFETCH_SMILES` (padrão 2) vale só para essa fila. Para o painel admin: `ADMIN_PASSWORD`, `ADMIN_DATABASE_URL` e, para ver
    as filas, `RABBIT_MGMT_USER` e `RABBIT_MGMT_PASSWORD`. Faça o deploy.
 
 ## Atualizar depois de mudar o código

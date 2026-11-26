@@ -166,3 +166,88 @@ def test_old_extension_without_id_is_listed_by_ip():
         assert c["id"] == "ip:127.0.0.1" and c["name"] == "" and "smiles" in c["last_poll_at"]
 
     asyncio.run(with_bridge(scenario))
+
+
+def _as(consumer_id):
+    return {**AUTH, "X-Consumer-Id": consumer_id}
+
+
+def test_released_job_goes_to_another_consumer_not_back_to_the_releaser():
+    async def scenario(bridge, http):
+        crawl = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-26"))
+        async with http.get("/jobs/next?provider=azul&wait=2", headers=_as("worker")) as r:
+            job = await r.json()
+        async with http.post(f"/jobs/{job['id']}/release", headers=_as("outro"), json={"reason": "x"}) as r:
+            assert r.status == 409  # só quem pegou pode devolver
+        async with http.post(f"/jobs/{job['id']}/release", headers=_as("worker"),
+                             json={"reason": "sem resposta"}) as r:
+            assert (await r.json())["requeued"] is True
+        # quem devolveu não recebe de novo
+        async with http.get("/jobs/next?provider=azul&wait=1", headers=_as("worker")) as r:
+            assert r.status == 204
+        async with http.get("/jobs/next?provider=azul&wait=1", headers=_as("chrome")) as r:
+            again = await r.json()
+        assert again["id"] == job["id"]
+        async with http.post(f"/jobs/{job['id']}/result", headers=_as("chrome"),
+                             json={"url": "u", "payload": FIXTURE}) as r:
+            assert r.status == 200
+        _payload, flights = await crawl
+        assert len(flights) == 3
+        assert bridge.consumers["worker"].jobs["released"] == 1
+        assert bridge.consumers["chrome"].jobs["done"] == 1
+
+    asyncio.run(with_bridge(scenario))
+
+
+def test_release_restarts_the_claim_window():
+    async def scenario(bridge, http):
+        crawl = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-26"))
+        await asyncio.sleep(0.6)  # quase todo o prazo para pegar
+        async with http.get("/jobs/next?provider=azul&wait=1", headers=_as("worker")) as r:
+            job = await r.json()
+        async with http.post(f"/jobs/{job['id']}/release", headers=_as("worker"), json={}) as r:
+            assert r.status == 200
+        await asyncio.sleep(0.6)  # já passou 1.2 s desde que entrou, mas só 0.6 desde a devolução
+        async with http.get("/jobs/next?provider=azul&wait=1", headers=_as("chrome")) as r:
+            assert r.status == 200
+        async with http.post(f"/jobs/{job['id']}/result", headers=_as("chrome"),
+                             json={"url": "u", "payload": FIXTURE}) as r:
+            assert r.status == 200
+        await crawl
+
+    asyncio.run(with_bridge(scenario, claim_timeout_s=1, job_timeout_s=5))
+
+
+def test_unclaimed_after_release_reports_who_released():
+    async def scenario(bridge, http):
+        crawl = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-26"))
+        async with http.get("/jobs/next?provider=azul&wait=1", headers=_as("worker")) as r:
+            job = await r.json()
+        await http.post(f"/jobs/{job['id']}/release", headers=_as("worker"), json={"reason": "sem resposta"})
+        with pytest.raises(JobNotClaimed, match="worker: sem resposta"):
+            await crawl
+
+    asyncio.run(with_bridge(scenario, claim_timeout_s=0.5, job_timeout_s=5))
+
+
+def test_job_fails_after_too_many_releases():
+    async def scenario(bridge, http):
+        crawl = asyncio.create_task(bridge.crawl("azul", "GIG", "MAD", "2026-12-26"))
+        for n in range(4):
+            async with http.get("/jobs/next?provider=azul&wait=1", headers=_as(f"c{n}")) as r:
+                job = await r.json()
+            async with http.post(f"/jobs/{job['id']}/release", headers=_as(f"c{n}"), json={"reason": "nada"}) as r:
+                assert (await r.json())["requeued"] is (n < 3)
+        with pytest.raises(BridgeError, match="devolvido por todos"):
+            await crawl
+
+    asyncio.run(with_bridge(scenario))
+
+
+def test_prefetch_per_queue(monkeypatch):
+    from worker import config
+    monkeypatch.setattr(config, "PREFETCH_COUNT", 1)
+    monkeypatch.setenv("PREFETCH_SMILES", "2")
+    monkeypatch.delenv("PREFETCH_AZUL", raising=False)
+    assert config.prefetch_for("crawl.smiles") == 2
+    assert config.prefetch_for("crawl.azul") == 1
