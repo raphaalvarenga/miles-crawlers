@@ -22,7 +22,8 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       # Busca com o cabeçalho X-Milheirinho-Internal-Token igual a este segredo fica marcada
-      # como interna (rodadas de teste por script) e sai do Analytics do painel. Vazio: nenhuma.
+      # como interna (rodadas de teste por script) e sai do Analytics do painel. O mesmo segredo
+      # libera o painel admin para marcar trechos não atendidos. Vazio: nenhum dos dois.
       Search__InternalToken: ${SEARCH_INTERNAL_TOKEN:-}
       # Para trocar sem gerar imagem nova, descomente e ajuste:
       # ConnectionStrings__Postgres: "Host=192.168.1.40;Port=5432;Username=postgres;Password=...;Database=milesdb"
@@ -68,6 +69,8 @@ services:
       BRIDGE_URL: http://bridge:8765
       BRIDGE_TOKEN: ${BRIDGE_TOKEN}
       API_URL: http://api:8080
+      # Para marcar trechos não atendidos pela API (o mesmo segredo do serviço api).
+      SEARCH_INTERNAL_TOKEN: ${SEARCH_INTERNAL_TOKEN:-}
       RABBIT_MGMT_URL: http://192.168.1.40:15672
       RABBIT_MGMT_USER: ${RABBIT_MGMT_USER:-}
       RABBIT_MGMT_PASSWORD: ${RABBIT_MGMT_PASSWORD:-}

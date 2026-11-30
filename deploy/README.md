@@ -61,7 +61,8 @@ só funciona dentro da sua rede. Se a API mudar de endereço, gere o frontend de
 2. **Stacks > Add stack**, nome `milheirinho`, cole [`milheirinho-stack.yml`](milheirinho-stack.yml).
 3. Em **Environment variables**, adicione `BRIDGE_TOKEN` com o token da extensão,
    `SEARCH_INTERNAL_TOKEN` com um segredo qualquer (as buscas de teste por script mandam ele
-   no cabeçalho `X-Milheirinho-Internal-Token` e ficam fora do Analytics do painel) e, se tiver
+   no cabeçalho `X-Milheirinho-Internal-Token` e ficam fora do Analytics do painel; o painel usa o mesmo
+   segredo para marcar trechos não atendidos) e, se tiver
    mais de uma extensão ligada (outro Chrome, Brave ou perfil), `PREFETCH_COUNT` com o número
    delas (padrão 1). Na Smiles o `smiles-worker` (Camoufox) conta como mais um consumidor:
    `PREFETCH_SMILES` (padrão 2) vale só para essa fila. Para o painel admin: `ADMIN_PASSWORD`, `ADMIN_DATABASE_URL` e, para ver
