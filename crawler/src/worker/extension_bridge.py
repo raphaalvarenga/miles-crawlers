@@ -11,8 +11,12 @@ HTTP (Bearer token em tudo, menos /health):
     POST /jobs/{id}/result   {"url", "payload"}   JSON da API de disponibilidade
     POST /jobs/{id}/failed   {"error"}
     POST /jobs/{id}/blocked  {"url"}               verificação anti-bot na aba
-    POST /jobs/{id}/release  {"reason"}            devolve o job: outro consumidor pega
-                                                   (quem devolveu não recebe o mesmo de novo)
+    POST /jobs/{id}/release  {"reason", "blocked", "pause_s"}
+                                                   devolve o job: outro consumidor pega
+                                                   (quem devolveu não recebe o mesmo de novo);
+                                                   blocked: foi verificação anti-bot; pause_s:
+                                                   quanto tempo o consumidor vai ficar parado
+    POST /heartbeat          {"pause_s", "reason"}  consumidor pausado avisando que está vivo
 
 Cada extensão se identifica nos cabeçalhos X-Consumer-Id (gerado na instalação),
 X-Consumer-Name (nome dado nas opções, codificado como URL) e X-Extension-Version.
@@ -105,9 +109,28 @@ class Consumer:
     current_job: Optional[str] = None
     last_job_at: Optional[float] = None
     last_claim_at: float = 0.0  # rodízio: o job vai para quem pegou um há mais tempo
+    # Pausa que o próprio consumidor avisou (bloqueio, falhas seguidas, teto por hora).
+    paused_until: Optional[float] = None
+    pause_reason: str = ""
+    # Última falha, bloqueio ou devolução: {"reason", "at", "blocked"}.
+    last_problem: Optional[dict] = None
+
+    def problem(self, reason: str, blocked: bool = False) -> None:
+        self.last_problem = {"reason": reason, "at": time.time(), "blocked": blocked}
+
+    def pause(self, seconds: float, reason: str) -> None:
+        if seconds > 0:
+            self.paused_until = time.time() + min(seconds, 24 * 3600)
+            self.pause_reason = reason
+        else:
+            self.paused_until, self.pause_reason = None, ""
 
     def as_dict(self, now: float) -> dict:
+        paused = self.paused_until is not None and self.paused_until > now
         return {
+            "paused_until": self.paused_until if paused else None,
+            "pause_reason": self.pause_reason if paused else "",
+            "last_problem": self.last_problem,
             "id": self.id,
             "name": self.name,
             "version": self.version,
@@ -238,6 +261,7 @@ class ExtensionBridge:
         app.router.add_post("/jobs/{job_id}/failed", self._failed)
         app.router.add_post("/jobs/{job_id}/blocked", self._blocked)
         app.router.add_post("/jobs/{job_id}/release", self._release)
+        app.router.add_post("/heartbeat", self._heartbeat)
         return app
 
     async def start(self, host: str, port: int) -> web.AppRunner:
@@ -303,6 +327,7 @@ class ExtensionBridge:
         self.last_poll_at[provider] = time.time()
         consumer = self._consumer(request)
         consumer.last_poll_at[provider] = consumer.last_seen
+        consumer.pause(0, "")  # voltou a pedir jobs: não está mais pausado
         try:
             wait = min(max(float(request.query.get("wait", self.poll_wait_s)), 0), 25)
         except ValueError:
@@ -376,6 +401,7 @@ class ExtensionBridge:
         error = str(body.get("error") or "erro sem detalhe")[:500]
         logger.warning("Ponte: extensão falhou o job %s: %s", job.id, error)
         self._finish(request, job, "failed")
+        self._consumer(request).problem(error)
         job.future.set_exception(BridgeError(f"extensão: {error}"))
         return web.json_response({"ok": True})
 
@@ -387,6 +413,7 @@ class ExtensionBridge:
         url = str(body.get("url") or job.url)[:500]
         logger.warning("Ponte: verificação anti-bot no job %s (%s); extensão pausou %s", job.id, url, job.provider)
         self._finish(request, job, "blocked")
+        self._consumer(request).problem("verificação anti-bot", blocked=True)
         job.future.set_exception(BridgeError(f"bloqueio anti-bot em {url}"))
         return web.json_response({"ok": True})
 
@@ -404,8 +431,14 @@ class ExtensionBridge:
         if job.claimed_by != consumer.id:
             return web.json_response({"error": "job não está com este consumidor"}, status=409)
         reason = str(body.get("reason") or "sem detalhe")[:300]
+        blocked = body.get("blocked") is True
         who = consumer.name or consumer.id
         self._finish(request, job, "released")
+        # Bloqueio devolvido também conta como bloqueio, para aparecer no painel.
+        if blocked:
+            consumer.jobs["blocked"] += 1
+        consumer.problem(reason, blocked)
+        consumer.pause(_seconds(body.get("pause_s")), reason)
         job.released_by.add(consumer.id)
         job.release_reasons.append(f"{who}: {reason}")
         if len(job.release_reasons) > MAX_RELEASES:
@@ -418,3 +451,19 @@ class ExtensionBridge:
         job.waiting_since = time.time()
         self._enqueue(job)
         return web.json_response({"ok": True, "requeued": True})
+
+    async def _heartbeat(self, request: web.Request):
+        """Consumidor pausado avisando que está vivo (e até quando fica parado)."""
+        body = await self._body(request)
+        consumer = self._consumer(request)
+        consumer.pause(_seconds(body.get("pause_s")), str(body.get("reason") or "pausado")[:300])
+        return web.json_response({"ok": True})
+
+
+def _seconds(value) -> float:
+    """Segundos de pausa vindos do consumidor; qualquer coisa inválida vira 0."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return seconds if seconds > 0 and seconds == seconds else 0.0

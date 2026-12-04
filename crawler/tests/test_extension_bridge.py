@@ -278,3 +278,9 @@ def test_job_goes_to_the_consumer_idle_longest_not_the_first_poll():
         assert await chrome is None
 
     asyncio.run(with_bridge(scenario))
+
+
+def test_heartbeat_ignores_invalid_pause():
+    from worker.extension_bridge import _seconds
+    assert _seconds("abc") == 0 and _seconds(None) == 0 and _seconds(-5) == 0 and _seconds(float("nan")) == 0
+    assert _seconds("30") == 30.0

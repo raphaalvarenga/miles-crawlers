@@ -6,7 +6,9 @@ regras delas: intervalo entre buscas, teto por hora e pausa quando começa a fal
 
 O que ele não consegue (nenhuma resposta, erro do site, verificação anti-bot) volta para
 a ponte com POST /jobs/{id}/release, e uma extensão pega o mesmo job. Assim o Camoufox
-nunca derruba uma busca que o Chrome conseguiria fazer.
+nunca derruba uma busca que o Chrome conseguiria fazer. A devolução diz se foi bloqueio e
+quanto tempo ele fica parado; durante a pausa, POST /heartbeat mantém o painel mostrando
+"pausado" em vez de "desconectado".
 """
 
 from __future__ import annotations
@@ -56,6 +58,10 @@ class Settings:
     pause_s: float = 15 * 60
     block_pause_s: float = 30 * 60         # verificação anti-bot
     margin_s: float = 15                   # folga para devolver antes do prazo da ponte
+    # Parado por mais que isso, avisa a ponte que está vivo (e até quando fica parado) a
+    # cada heartbeat_s: sem isso, a ponte o mostra como desconectado depois de 2 min.
+    heartbeat_after_s: float = 30
+    heartbeat_s: float = 60
 
 
 class Pacer:
@@ -78,6 +84,12 @@ class Pacer:
         if len(self.times) >= self.s.max_per_hour:
             waits.append(self.times[0] + 3600 - now)
         return max(0.0, *waits)
+
+    def why_waiting(self) -> str:
+        """Motivo da espera atual, para a ponte mostrar no painel."""
+        if self.paused_until > self.clock() and self.reason:
+            return self.reason
+        return "teto de buscas por hora"
 
     def started(self) -> None:
         self.times.append(self.clock())
@@ -146,7 +158,9 @@ class BridgeClient:
             while True:
                 wait = self.pacer.wait_s()
                 if wait > 0:
-                    await asyncio.sleep(min(wait, 60))
+                    if wait >= self.s.heartbeat_after_s:
+                        await self.heartbeat(http, wait)
+                    await asyncio.sleep(min(wait, self.s.heartbeat_s))
                     continue
                 try:
                     await self.step(http)
@@ -189,9 +203,23 @@ class BridgeClient:
                 return "done"
             self.pacer.failed("a ponte não aceitou o resultado (prazo do job?)")
             return "released"
-        await self._post(http, job, "release", {"reason": outcome.release})
-        self.pacer.failed(outcome.release or "falha", blocked=outcome.blocked)
+        # Pausa decidida antes de devolver: a ponte mostra o motivo e até quando fica parado.
+        reason = outcome.release or "falha"
+        self.pacer.failed(reason, blocked=outcome.blocked)
+        await self._post(http, job, "release",
+                         {"reason": reason, "blocked": outcome.blocked, "pause_s": round(self.pacer.wait_s())})
         return "released"
+
+    async def heartbeat(self, http: aiohttp.ClientSession, wait: float) -> None:
+        """Avisa a ponte que está vivo, mas parado por `wait` segundos."""
+        try:
+            async with http.post(f"{self.base}/heartbeat",
+                                 json={"pause_s": round(wait), "reason": self.pacer.why_waiting()},
+                                 timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status >= 400:
+                    logger.warning("Smiles worker: /heartbeat: HTTP %s", resp.status)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            logger.warning("Smiles worker: ponte inacessível no heartbeat: %s", error)
 
     async def _post(self, http: aiohttp.ClientSession, job: dict, action: str, body: dict) -> bool:
         async with http.post(f"{self.base}/jobs/{job['id']}/{action}", json=body,
