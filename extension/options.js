@@ -1,5 +1,5 @@
 import {
-  DEFAULT_SETTINGS, PROVIDERS, bridgeOriginPattern, bridgeUrlAllowed, consumerId, hourLimit, loadSettings, saveSettings,
+  DEFAULT_SETTINGS, PROVIDERS, bridgeOriginPattern, bridgeUrlAllowed, consumerId, hourLimit, loadSettings, pauseEnds, saveSettings,
 } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
@@ -84,7 +84,8 @@ async function showStatus() {
     return;
   }
   const paused = Object.entries(runtime.paused || {})
-    .map(([p, v]) => `${p} desde ${when(v.since)} (aba ${v.tabId})`).join("; ") || "nenhuma";
+    .map(([p, v]) => `${p} desde ${when(v.since)}, volta sozinha às ${when(pauseEnds(p, v))} (aba ${v.tabId})`)
+    .join("; ") || "nenhuma";
   const jobs = Object.entries(runtime.lastJobs || {});
   const jobLines = jobs.length
     ? jobs.map(([p, j]) => `  ${PROVIDERS[p]?.label ?? p}: ${j.id} ${j.outcome} em ${when(j.at)}`)

@@ -20,24 +20,37 @@ export function hourLimit(settings, provider) {
   return Number.isFinite(value) && value >= 1 ? value : DEFAULT_SETTINGS.maxPerHourBy[provider] ?? 40;
 }
 
-// Por provider: de onde a URL do job pode vir e quanto esperar a resposta.
+// Por provider: de onde a URL do job pode vir, quanto esperar a resposta e quanto tempo
+// fica pausado depois de uma verificação anti-bot (passado esse prazo, volta sozinho).
+// Azul: o bloqueio da Akamai ("acesso foi limitado momentaneamente") não tem o que
+// resolver e passa sozinho. Smiles: o "Eu sou humano" dá para resolver na aba; o prazo
+// só evita que o programa fique parado para sempre se ninguém resolver.
 export const PROVIDERS = {
   smiles: {
     label: "Smiles",
     allowedHosts: ["www.smiles.com.br"],
     pageTimeoutMs: 60_000,
+    blockPauseMs: 60 * 60_000,
   },
   azul: {
     label: "Azul (TudoAzul)",
     allowedHosts: ["www.voeazul.com.br"],
     pageTimeoutMs: 60_000,
+    blockPauseMs: 20 * 60_000,
   },
   latam: {
     label: "LATAM (LATAM Pass)",
     allowedHosts: ["www.latamairlines.com"],
     pageTimeoutMs: 60_000,
+    blockPauseMs: 30 * 60_000,
   },
 };
+
+/** Até quando vai a pausa por bloqueio (pausa gravada antes da 0.8.1 não tem `until`). */
+export function pauseEnds(provider, entry) {
+  if (Number.isFinite(entry && entry.until)) return entry.until;
+  return ((entry && entry.since) || 0) + (PROVIDERS[provider]?.blockPauseMs ?? 30 * 60_000);
+}
 
 export async function loadSettings() {
   const { settings } = await chrome.storage.local.get("settings");

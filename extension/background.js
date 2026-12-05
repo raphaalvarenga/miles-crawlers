@@ -5,13 +5,14 @@
 // buscas e o seu teto de buscas por hora (uma companhia não gasta a cota da outra).
 //
 // Bloqueio anti-bot: avisa a ponte (o job falha), deixa a aba aberta, pausa só
-// aquele programa e notifica. Quando a pessoa resolve e a página volta ao normal
-// na mesma aba, o programa volta sozinho (ou pelo botão "Retomar" nas opções).
+// aquele programa e notifica. A pausa acaba quando a página volta ao normal na mesma
+// aba, quando a aba é fechada, pelo botão "Retomar" nas opções ou, sem nada disso, no
+// fim do prazo do programa (PROVIDERS[...].blockPauseMs): aí a aba fecha e ele volta.
 //
 // O service worker do MV3 pode ser descarregado a qualquer hora: o que precisa
 // sobreviver fica em chrome.storage.local, e um alarme a cada 30 s religa os laços.
 import {
-  EXTENSION_VERSION, PROVIDERS, bridgeUrlAllowed, consumerId, hourLimit, jobUrlAllowed, loadSettings,
+  EXTENSION_VERSION, PROVIDERS, bridgeUrlAllowed, consumerId, hourLimit, jobUrlAllowed, loadSettings, pauseEnds,
 } from "./config.js";
 
 const ALARM = "miles-tick";
@@ -33,7 +34,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function loadRuntime() {
   const { [RUNTIME_KEY]: runtime } = await chrome.storage.local.get(RUNTIME_KEY);
   const merged = {
-    paused: {},        // provider → { since, tabId, url }
+    paused: {},        // provider → { since, until, tabId, url }
     nextAllowedAt: {}, // provider → ms: ritmo entre buscas do mesmo programa
     pageTimesBy: {},   // provider → ms das buscas da última hora daquele programa
     limitedUntil: {},  // provider → ms: parado pelo teto por hora até essa hora
@@ -125,18 +126,51 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     waiters.delete(tabId);
     waiter.resolve({ kind: "closed" });
   }
+  // Fechar a aba da verificação libera o programa: sem ela não há como resolver.
+  releaseTabPause(tabId).catch(() => {});
 });
 
-async function resumeIfBlockedTab(tabId) {
-  const providers = await updateRuntime((runtime) => {
+/** Tira a pausa dos programas presos a essa aba; devolve quais eram. */
+function clearTabPause(tabId) {
+  return updateRuntime((runtime) => {
     const found = Object.keys(runtime.paused).filter((p) => runtime.paused[p].tabId === tabId);
     for (const p of found) delete runtime.paused[p];
     return found;
   });
+}
+
+async function resumeIfBlockedTab(tabId) {
+  const providers = await clearTabPause(tabId);
   if (!providers.length) return;
   notify(`resumed:${tabId}`, "Milheirinho Coletor retomado", `Verificação resolvida: ${providers.join(", ")} volta à fila.`);
   setTimeout(() => chrome.tabs.remove(tabId).catch(() => {}), 3000);
   loop();
+}
+
+async function releaseTabPause(tabId) {
+  const providers = await clearTabPause(tabId);
+  if (!providers.length) return;
+  notify(`resumed:${tabId}`, "Milheirinho Coletor retomado", `Aba da verificação fechada: ${providers.join(", ")} volta à fila.`);
+  loop();
+}
+
+// Pausa presa a uma aba que não existe mais (o navegador reiniciou ou a aba sumiu sem
+// o aviso de fechamento): ninguém vai resolver nela, então a pausa sai.
+async function dropOrphanPauses() {
+  const { paused } = await loadRuntime();
+  const gone = [];
+  for (const [provider, entry] of Object.entries(paused)) {
+    const exists = await Promise.resolve()
+      .then(() => chrome.tabs.get(entry.tabId))
+      .then(() => true, () => false);
+    if (!exists) gone.push([provider, entry.tabId]);
+  }
+  if (!gone.length) return;
+  await updateRuntime((runtime) => {
+    for (const [provider, tabId] of gone) {
+      if (runtime.paused[provider] && runtime.paused[provider].tabId === tabId) delete runtime.paused[provider];
+    }
+  });
 }
 
 // ── Avisos ────────────────────────────────────────────────────────────────
@@ -234,12 +268,15 @@ async function processJob(settings, job) {
       await finishJob(job, "done");
     } else if (outcome.kind === "blocked") {
       closeTab = false;
+      const since = Date.now();
+      const until = since + PROVIDERS[job.provider].blockPauseMs;
       await finishJob(job, "blocked", (runtime) => {
-        runtime.paused[job.provider] = { since: Date.now(), tabId: tab.id, url: outcome.url };
+        runtime.paused[job.provider] = { since, until, tabId: tab.id, url: outcome.url };
       });
       await bridge(settings, "POST", `/jobs/${job.id}/blocked`, { url: outcome.url }).catch(() => {});
       notify(`blocked:${job.provider}`, `Verificação em ${PROVIDERS[job.provider].label}`,
-        "Resolva na aba aberta (recarregue quando o site liberar). A fila volta sozinha depois.");
+        "Resolva na aba aberta (recarregue quando o site liberar) ou feche a aba. Sem isso, "
+        + `volta sozinho às ${new Date(until).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}.`);
     } else {
       const message = {
         captured: `a API respondeu HTTP ${outcome.status}`,
@@ -269,6 +306,7 @@ async function processJob(settings, job) {
 async function loop() {
   const settings = await loadSettings();
   if (!settings.enabled || !settings.token) return;
+  await dropOrphanPauses().catch(() => {});
   for (const provider of settings.providers) {
     if (PROVIDERS[provider] && !running.has(provider)) providerLoop(provider);
   }
@@ -285,7 +323,17 @@ async function providerLoop(provider) {
         const now = Date.now();
         const pages = (runtime.pageTimesBy[provider] || []).filter((t) => now - t < HOUR_MS);
         runtime.pageTimesBy[provider] = pages;
-        if (runtime.paused[provider]) return { stop: true };
+        const pause = runtime.paused[provider];
+        if (pause) {
+          if (now < pauseEnds(provider, pause)) return { stop: true };
+          // Prazo da pausa vencido (o alarme de 30 s religa o laço): volta à fila.
+          delete runtime.paused[provider];
+          runtime.lastError = {
+            at: now,
+            message: `${PROVIDERS[provider].label}: fim da pausa por verificação anti-bot; volta à fila`,
+          };
+          return { expiredTab: pause.tabId };
+        }
         const limit = hourLimit(settings, provider);
         if (pages.length >= limit) {
           // Volta quando a busca mais antiga da janela completar 1 h (o alarme religa).
@@ -303,6 +351,11 @@ async function providerLoop(provider) {
         return { waitMs: (runtime.nextAllowedAt[provider] || 0) - now };
       });
       if (gate.stop) break;
+      if (gate.expiredTab !== undefined) {
+        // A aba da verificação já não serve: a próxima busca abre outra.
+        if (gate.expiredTab != null) await chrome.tabs.remove(gate.expiredTab).catch(() => {});
+        continue;
+      }
       if (gate.waitMs > 0) {
         await sleep(Math.min(Math.max(gate.waitMs, 500), 20_000));
         continue;
