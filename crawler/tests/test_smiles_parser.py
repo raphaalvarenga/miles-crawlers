@@ -13,7 +13,7 @@ from worker.smiles_parser import (  # noqa: E402
     build_url,
     parse_smiles_flights,
 )
-from worker.utils import flight_to_snapshot  # noqa: E402
+from worker.utils import cheapest_snapshots, flight_to_snapshot  # noqa: E402
 
 PAYLOAD = {
     "requestedFlightSegmentList": [{
@@ -89,3 +89,40 @@ def test_missing_tax_is_unknown():
     flight = parse_smiles_flights(PAYLOAD)[0]
     assert flight["taxes_cents"] is None
     assert flight_to_snapshot(flight, "2026-12-01", "smiles")["taxes_cents"] is None
+
+
+def _flights(*cabins_and_miles):
+    import copy
+    flight = PAYLOAD["requestedFlightSegmentList"][0]["flightList"][0]
+    entries = []
+    for cabin, miles in cabins_and_miles:
+        entry = copy.deepcopy(flight)
+        entry["cabin"] = cabin
+        entry["fareList"] = [{"type": "SMILES", "miles": miles, "money": 0}]
+        entries.append(entry)
+    flights = parse_smiles_flights({"requestedFlightSegmentList": [{"flightList": entries}]})
+    return [flight_to_snapshot(f, "2027-03-01", "smiles") for f in flights]
+
+
+@pytest.mark.parametrize("cabin, expected", [
+    ("ECONOMIC", "Economy"),
+    ("PREMIUM_ECONOMIC", "PremiumEconomy"),
+    ("BUSINESS_AMERICAS", "PremiumEconomy"),  # "Gol Premium" no site
+    ("COMFORT", "PremiumEconomy"),
+    ("BUSINESS", "Business"),
+    ("FIRST_CLASS", "First"),
+])
+def test_smiles_cabin_names(cabin, expected):
+    assert _flights((cabin, 1000))[0]["class"] == expected
+
+
+def test_gol_premium_does_not_replace_economy_price():
+    # A Smiles manda o mesmo voo duas vezes: Econômica e Gol Premium.
+    saved = cheapest_snapshots(_flights(("ECONOMIC", 12300), ("BUSINESS_AMERICAS", 33700)))
+    assert {s["class"]: s["miles_price"] for s in saved} == {"Economy": 12300, "PremiumEconomy": 33700}
+
+
+@pytest.mark.parametrize("prices", [(12300, 33700), (33700, 12300), (0, 12300), (12300, 0)])
+def test_repeated_flight_keeps_lowest_price(prices):
+    saved = cheapest_snapshots(_flights(*[("ECONOMIC", p) for p in prices]))
+    assert [s["miles_price"] for s in saved] == [12300]

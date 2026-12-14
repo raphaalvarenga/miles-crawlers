@@ -14,7 +14,20 @@ _CLASS_BY_CABIN = {
     "PREMIUM_ECONOMY": "PremiumEconomy",
     "BUSINESS": "Business",
     "FIRST": "First",
+    # Nomes da Smiles. BUSINESS_AMERICAS é a "Gol Premium" (e COMFORT, a "Premium"): cabine
+    # intermediária, não a executiva. Sem eles, o voo entrava como Economy e o preço da
+    # Premium ficava por cima do da Econômica no mesmo voo.
+    "PREMIUM_ECONOMIC": "PremiumEconomy",
+    "BUSINESS_AMERICAS": "PremiumEconomy",
+    "COMFORT": "PremiumEconomy",
+    "FIRST_CLASS": "First",
 }
+
+# Colunas do índice único de fare_snapshots (ON CONFLICT em db.insert_fare_snapshot).
+_SNAPSHOT_KEY = (
+    "origin", "destination", "travel_date", "provider", "carrier_code", "flight_number",
+    "departure_time", "arrival_time", "class", "direct_only",
+)
 
 
 def _flight_number(flight: dict) -> str:
@@ -193,6 +206,23 @@ def flight_to_snapshot(flight: dict, travel_date: str, provider: str) -> dict:
         "carrier_code": flight.get("carrier_code", ""),
         "flight_number": flight.get("flight_number", ""),
     }
+
+
+def cheapest_snapshots(snapshots: list[dict]) -> list[dict]:
+    """Um snapshot por voo e cabine, com o menor preço.
+
+    Se a coleta trouxer o mesmo voo mais de uma vez na mesma cabine, o banco ficaria com o
+    último gravado, não com o mais barato. Preço zero (tarifa que não veio) só fica se não
+    houver outro.
+    """
+    best: dict[tuple, dict] = {}
+    for s in snapshots:
+        key = tuple(s.get(column) for column in _SNAPSHOT_KEY)
+        current = best.get(key)
+        price = s.get("miles_price") or 0
+        if current is None or (price > 0 and price < (current.get("miles_price") or float("inf"))):
+            best[key] = s
+    return list(best.values())
 
 
 def summarize_price_history(snapshots: list[dict]) -> list[dict]:

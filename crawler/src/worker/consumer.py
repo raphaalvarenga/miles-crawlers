@@ -22,7 +22,7 @@ from worker.db import (
     insert_fare_price_history,
 )
 from worker.errors import RequeueJob
-from worker.utils import flight_to_snapshot, summarize_price_history
+from worker.utils import cheapest_snapshots, flight_to_snapshot, summarize_price_history
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +104,8 @@ async def handle_message(message: IncomingMessage):
                 return
 
             crawled_since = await db_now()
-            snapshots = [flight_to_snapshot(flight, travel_date, provider) for flight in flights]
+            snapshots = cheapest_snapshots(
+                [flight_to_snapshot(flight, travel_date, provider) for flight in flights])
             for snapshot in snapshots:
                 await insert_fare_snapshot(snapshot)
 
