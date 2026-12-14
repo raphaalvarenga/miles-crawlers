@@ -174,7 +174,10 @@ async function dropOrphanPauses() {
 }
 
 // ── Avisos ────────────────────────────────────────────────────────────────
+// O Firefox do Android não tem notificações nem janelas: lá o aviso fica só no quadro
+// Estado das opções e na aba da verificação, que continua aberta.
 function notify(id, title, message) {
+  if (!chrome.notifications) return;
   chrome.notifications.create(id, {
     type: "basic",
     iconUrl: "icons/icon128.png",
@@ -185,13 +188,13 @@ function notify(id, title, message) {
   }, () => void chrome.runtime.lastError);
 }
 
-chrome.notifications.onClicked.addListener(async (id) => {
+chrome.notifications?.onClicked.addListener(async (id) => {
   if (!id.startsWith("blocked:")) return;
   const runtime = await loadRuntime();
   const entry = runtime.paused[id.slice("blocked:".length)];
   if (!entry) return;
   const tab = await chrome.tabs.update(entry.tabId, { active: true }).catch(() => null);
-  if (tab) await chrome.windows.update(tab.windowId, { focused: true });
+  if (tab && chrome.windows) await chrome.windows.update(tab.windowId, { focused: true });
 });
 
 // ── Job ───────────────────────────────────────────────────────────────────
@@ -201,10 +204,21 @@ function randomDelayMs(settings) {
   return 1000 * (low + Math.random() * (high - low));
 }
 
+// No Android a aba em segundo plano fica suspensa e o site não chega a buscar: lá a
+// aba da busca abre sempre na frente.
+let androidPromise = null;
+function onAndroid() {
+  androidPromise ||= Promise.resolve()
+    .then(() => chrome.runtime.getPlatformInfo())
+    .then((info) => info.os === "android", () => false);
+  return androidPromise;
+}
+
 async function openAndCapture(settings, job) {
   const provider = PROVIDERS[job.provider];
+  const active = Boolean(settings.foreground) || (await onAndroid());
   // Abre em branco, registra a espera e só então navega: nenhuma resposta escapa.
-  const tab = await chrome.tabs.create({ url: "about:blank", active: Boolean(settings.foreground) });
+  const tab = await chrome.tabs.create({ url: "about:blank", active });
   const outcome = await new Promise((resolve) => {
     const timer = setTimeout(() => {
       waiters.delete(tab.id);
@@ -403,7 +417,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.settings) loop();
 });
-chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+chrome.action?.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 
 // Mensagens da página de opções.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

@@ -144,6 +144,64 @@ no homelab, tire a Smiles da ponte assim.
 - Use um perfil do Chrome **sem login** na Smiles, no TudoAzul ou no LATAM Pass, e mantenha o
   volume baixo. O limite prático é de ~100 buscas por hora por Chrome.
 
+## Celular Android (Firefox)
+
+O Firefox para Android roda a mesma extensão. O celular vira mais um consumidor da
+ponte, como o Chrome e o Brave. Precisa do **Firefox 128 ou mais novo**.
+
+### Montar e assinar (uma vez por versão, no PC)
+
+O Firefox normal só instala extensão assinada pela Mozilla. A assinatura é grátis,
+automática e não publica nada na loja.
+
+1. Monte a versão do Firefox e compacte:
+
+   ```powershell
+   cd miles-crawlers\extension; node build-firefox.mjs
+   ```
+
+   ```powershell
+   C:\Windows\System32\tar.exe -a -c -f dist\coletor-firefox.zip -C dist\firefox manifest.json background.js config.js hook.js relay.js options.html options.js icons
+   ```
+
+2. Entre em <https://addons.mozilla.org/developers/> com uma conta Mozilla e vá em
+   **Enviar uma nova extensão**. Escolha **Por conta própria** ("On your own"), não
+   "No site". Envie o `dist\coletor-firefox.zip` e marque o
+   **Android** nas plataformas. Na pergunta sobre código-fonte, responda **Não** (o código
+   não é minificado).
+3. Em alguns minutos a página da versão oferece o arquivo **.xpi** assinado. Baixe e
+   mande para o celular (Drive, cabo, e-mail para você mesmo).
+
+A cada versão nova, repita: `node build-firefox.mjs`, compacte e envie em
+**Enviar nova versão** na página da extensão. O número da versão tem que subir.
+
+### Instalar no celular
+
+1. No Firefox: **Configurações > Sobre o Firefox** e toque **5 vezes** no logo. Isso
+   liga o menu de depuração.
+2. Volte para **Configurações**. Aparece **Instalar extensão a partir de arquivo**:
+   escolha o `.xpi`.
+3. Abra as opções da extensão: **menu ⋮ > Extensões > Milheirinho Coletor >
+   Configurações**. Preencha como no passo 5. URL da ponte:
+   `http://192.168.1.40:8765`. Nome: algo como "Celular Moto G".
+4. Clique em **Salvar** e aceite o acesso à ponte e aos sites das companhias. No
+   Firefox esse acesso não vem liberado de fábrica: sem ele a extensão não funciona.
+
+### No dia a dia no celular
+
+- **Firefox aberto e na frente, tela ligada.** O Android congela o navegador em
+  segundo plano. Deixe carregando e ligue **Opções do desenvolvedor > Permanecer
+  ativo**. Também tire o Firefox da **otimização de bateria**.
+- A aba da busca abre sempre na frente: no Android, uma aba em segundo plano fica
+  suspensa e a busca não acontece. A opção "primeiro plano" é ignorada lá.
+- **Não há notificações.** Num bloqueio, a aba da verificação fica aberta e o quadro
+  **Estado** das opções mostra a pausa. Como no Chrome, a pausa sai sozinha no fim do
+  prazo ou quando você fecha a aba.
+- **Azul e IP:** no mesmo Wi-Fi do PC, o celular divide com o Chrome a cota da Azul,
+  que bloqueia por IP. Lá ele soma mesmo na Smiles. No 4G/5G o IP é outro, mas o
+  endereço `192.168.1.40` só é alcançado com uma VPN para casa (ex.: Tailscale ou
+  WireGuard) que mande pela VPN só a rede local.
+
 ## Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |
